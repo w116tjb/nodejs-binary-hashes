@@ -1,0 +1,87 @@
+name: Update Node.js binary hashes
+
+on:
+  schedule:
+    # Daily at 06:17 UTC. Off the top of the hour, when GitHub's scheduler queue is busiest.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # lets GITHUB_TOKEN push the updated CSV
+
+concurrency:
+  group: update-hashes
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash     # explicit "bash" turns on -eo pipefail
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300   # the first baseline run downloads several hundred archives
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build lookup CSV
+        run: |
+          CSV=node_binary_hashes.csv
+          prev=0
+          if [ -f "$CSV" ]; then prev=$(( $(wc -l < "$CSV") - 1 )); fi
+          echo "PREV_ROWS=$prev" >> "$GITHUB_ENV"
+
+          # Keep these arguments identical on every run. The CSV holds only the
+          # platforms and dates requested, so narrowing them later would drop rows
+          # (and trip the row-count guard below). After the first, baseline run,
+          # the committed cache means each daily run only downloads new releases.
+          python3 -I scripts/node_hash_lookup.py \
+            -o "$CSV" \
+            --cache-dir cache \
+            --archive-since 2024-01-01 \
+            --platforms win-x64 win-x86 win-arm64 linux-x64 linux-arm64 darwin-x64 darwin-arm64 \
+            2>&1 | tee run.log
+
+          now=$(( $(wc -l < "$CSV") - 1 ))
+          echo "NEW_ROWS=$now" >> "$GITHUB_ENV"
+
+          # Safety net: a transient nodejs.org failure drops that release's rows.
+          # Never publish a CSV that shrank.
+          if [ "$now" -lt "$prev" ]; then
+            echo "::error::Row count dropped from $prev to $now. Not committing."
+            exit 1
+          fi
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Node.js binary hash lookup"
+            echo "Rows: ${PREV_ROWS:-?} -> ${NEW_ROWS:-?}"
+            echo
+            echo '```'
+            cat run.log 2>/dev/null || echo "(no log)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit and push if changed
+        run: |
+          git add node_binary_hashes.csv cache
+          if git diff --cached --quiet; then
+            echo "No changes."
+            exit 0
+          fi
+
+          # Versions that gained rows, e.g. "22.21.0 24.11.0"
+          versions=$(git diff --cached -U0 -- node_binary_hashes.csv \
+                     | grep -E '^\+[0-9a-f]{64},' | cut -d, -f2 | sort -uV | paste -sd' ' -)
+
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "Update hashes: ${versions:-cache only}" \
+                     -m "Rows: ${PREV_ROWS} -> ${NEW_ROWS}"
+          git push
